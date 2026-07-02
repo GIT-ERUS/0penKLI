@@ -5,8 +5,6 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
-  schedule:
-    - cron: '0 9 * * 1'  # Weekly Monday 09:00 UTC
 
 permissions:
   contents: read
