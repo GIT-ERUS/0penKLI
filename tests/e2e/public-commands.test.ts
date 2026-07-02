@@ -190,8 +190,13 @@ describe('public commands E2E', () => {
     const data = parseJsonOutput(stdout);
     expect(Array.isArray(data)).toBe(true);
     expect(data.length).toBeGreaterThanOrEqual(1);
+    // ponytail: HN's jobs feed occasionally surfaces Ask HN posts whose `url`
+    // is null. Assert the universally-present fields (id, title) and only
+    // require that at least one item has a non-empty url.
+    expect(data[0]).toHaveProperty('id');
     expect(data[0]).toHaveProperty('title');
-    expect(data[0]).toHaveProperty('url');
+    const withUrl = data.filter((d) => typeof d.url === 'string' && d.url.length > 0);
+    expect(withUrl.length).toBeGreaterThanOrEqual(1);
   }, 30_000);
 
   it('hackernews search returns results for query', async () => {

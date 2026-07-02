@@ -22,7 +22,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { DEFAULT_DAEMON_PORT } from './constants.js';
+import { DEFAULT_DAEMON_PORT, unsupportedDaemonPortEnvMessage } from './constants.js';
 import { EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
@@ -34,7 +34,11 @@ import {
   getResponseCorsHeaders,
 } from './daemon-utils.js';
 
-const PORT = parseInt(process.env.OPENCLI_DAEMON_PORT ?? String(DEFAULT_DAEMON_PORT), 10);
+const PORT = DEFAULT_DAEMON_PORT;
+if (process.env.OPENCLI_DAEMON_PORT) {
+  log.error(unsupportedDaemonPortEnvMessage(process.env.OPENCLI_DAEMON_PORT));
+  process.exit(EXIT_CODES.USAGE_ERROR);
+}
 
 // ─── State ───────────────────────────────────────────────────────────
 
@@ -442,8 +446,15 @@ wss.on('connection', (ws: WebSocket) => {
         pending.delete(msg.id);
         p.resolve(msg);
       }
-    } catch {
-      // Ignore malformed messages
+    } catch (err) {
+      // Malformed message from the extension. Surface so protocol drift /
+      // version skew between daemon and extension shows up in the log
+      // instead of presenting as a generic command timeout downstream.
+      const sample = data.toString().slice(0, 200);
+      log.warn(
+        `[daemon] Ignoring malformed WS message from extension: ` +
+        `${err instanceof Error ? err.message : String(err)} (first 200 chars: ${JSON.stringify(sample)})`,
+      );
     }
   });
 

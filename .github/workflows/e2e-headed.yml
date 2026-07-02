@@ -14,8 +14,6 @@ on:
       - '.github/actions/setup-chrome/**'
       - '.github/workflows/e2e-headed.yml'
     tags: ['v*']
-  schedule:
-    - cron: '0 8 * * *'
   workflow_dispatch:
 
 concurrency:
