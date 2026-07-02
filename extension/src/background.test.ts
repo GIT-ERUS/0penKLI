@@ -74,11 +74,19 @@ function createChromeMock() {
   const groups: MockTabGroup[] = [];
   let lastFocusedWindowId = 2;
 
-  const query = vi.fn(async (queryInfo: { windowId?: number; active?: boolean; lastFocusedWindow?: boolean } = {}) => {
+  const removeEmptyGroups = () => {
+    for (let i = groups.length - 1; i >= 0; i -= 1) {
+      const group = groups[i];
+      if (!tabs.some((tab) => tab.groupId === group.id)) groups.splice(i, 1);
+    }
+  };
+
+  const query = vi.fn(async (queryInfo: { windowId?: number; active?: boolean; lastFocusedWindow?: boolean; groupId?: number } = {}) => {
     return tabs.filter((tab) => {
       if (queryInfo.windowId !== undefined && tab.windowId !== queryInfo.windowId) return false;
       if (queryInfo.lastFocusedWindow && tab.windowId !== lastFocusedWindowId) return false;
       if (queryInfo.active !== undefined && !!tab.active !== queryInfo.active) return false;
+      if (queryInfo.groupId !== undefined && tab.groupId !== queryInfo.groupId) return false;
       return true;
     });
   });
@@ -118,6 +126,8 @@ function createChromeMock() {
         const tab = tabs.find((entry) => entry.id === tabId);
         if (!tab) throw new Error(`Unknown tab ${tabId}`);
         tab.windowId = moveProps.windowId;
+        tab.groupId = -1;
+        removeEmptyGroups();
         return tab;
       }),
       group: vi.fn(async (options: { tabIds?: number | number[]; groupId?: number; createProperties?: { windowId?: number } }) => {
@@ -135,8 +145,19 @@ function createChromeMock() {
           const tab = tabs.find((entry) => entry.id === tabId);
           if (!tab) throw new Error(`Unknown tab ${tabId}`);
           tab.groupId = groupId;
+          const group = groups.find((entry) => entry.id === groupId);
+          if (group) tab.windowId = group.windowId;
         }
+        removeEmptyGroups();
         return groupId;
+      }),
+      ungroup: vi.fn(async (tabIds: number | number[]) => {
+        const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        for (const tabId of ids) {
+          const tab = tabs.find((entry) => entry.id === tabId);
+          if (tab) tab.groupId = -1;
+        }
+        removeEmptyGroups();
       }),
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(id: number, info: chrome.tabs.TabChangeInfo) => void>,
       onRemoved: { addListener: vi.fn() } as Listener<(tabId: number) => void>,
@@ -148,9 +169,10 @@ function createChromeMock() {
         if (!group) throw new Error(`Unknown group ${groupId}`);
         return group;
       }),
-      query: vi.fn(async (queryInfo: { windowId?: number; title?: string } = {}) => groups.filter((group) => {
+      query: vi.fn(async (queryInfo: { windowId?: number; title?: string; color?: chrome.tabGroups.ColorEnum } = {}) => groups.filter((group) => {
         if (queryInfo.windowId !== undefined && group.windowId !== queryInfo.windowId) return false;
         if (queryInfo.title !== undefined && group.title !== queryInfo.title) return false;
+        if (queryInfo.color !== undefined && group.color !== queryInfo.color) return false;
         return true;
       })),
       update: vi.fn(async (groupId: number, updates: { title?: string; color?: chrome.tabGroups.ColorEnum; collapsed?: boolean }) => {
@@ -222,9 +244,13 @@ describe('background tab isolation', () => {
     vi.useRealTimers();
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket);
+    // Most tests exercise tab/session behavior, not daemon reconnect cadence.
+    // Keep the startup ping pending unless a test explicitly controls it.
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
   });
 
   afterEach(() => {
+    vi.clearAllTimers();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -737,6 +763,42 @@ describe('background tab isolation', () => {
     });
   });
 
+  it('uses the production-safe 30s keepalive alarm period', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false })));
+
+    await import('./background');
+
+    expect(chrome.alarms.create).toHaveBeenCalledWith('keepalive', { periodInMinutes: 0.5 });
+  });
+
+  it('reschedules a pending slow reconnect timer to fast cadence after daemon ping succeeds', async () => {
+    const { chrome } = createChromeMock();
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    vi.stubGlobal('chrome', chrome);
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new Error('daemon down'))
+      .mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mod = await import('./background');
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    mod.__test__.resetReconnectState();
+    mod.__test__.setReconnectPhaseStartedAt(Date.now() - 31_000);
+    mod.__test__.scheduleReconnectForTest();
+    expect(mod.__test__.getReconnectTimerDelay()).toBe(15_000);
+
+    await mod.__test__.connectForTest();
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(mod.__test__.getReconnectTimerDelay()).toBe(3_000);
+  });
+
   it('ignores daemon commands delivered to a superseded WebSocket', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -901,8 +963,8 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
 
-  it('reconciles an owned container with no stored leases without closing it', async () => {
-    const { chrome } = createChromeMock();
+  it('reconciles an owned adapter container with no stored leases without closing it or grouping new tabs', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
     await chrome.storage.local.set({
       opencli_target_lease_registry_v2: {
@@ -922,9 +984,13 @@ describe('background tab isolation', () => {
 
     const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'), 'https://after.example');
 
-    expect(tabId).toBe(1);
+    expect(tabId).not.toBe(1);
     expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'https://after.example' });
+    expect(tabs.find((tab) => tab.id === 1)?.url).toBe('https://automation.example');
+    expect(tabs.find((tab) => tab.id === 1)?.groupId).toBe(-1);
+    expect(tabs.find((tab) => tab.id === tabId)?.url).toBe('https://after.example');
+    expect(tabs.find((tab) => tab.id === tabId)?.groupId).toBe(-1);
+    expect(groups).toEqual([]);
   });
 
   it('restores owned and borrowed leases from the registry', async () => {
@@ -989,6 +1055,49 @@ describe('background tab isolation', () => {
     expect(chrome.windows.remove).not.toHaveBeenCalled();
   });
 
+  it('honors the persisted remaining idle lifetime on reconcile instead of granting a fresh full timeout', async () => {
+    const { chrome } = createChromeMock();
+    const now = Date.now();
+    // 5s left of a 30s adapter idle timeout when the service worker restarts.
+    const deadline = now + 5_000;
+    vi.stubGlobal('chrome', chrome);
+    await chrome.storage.local.set({
+      opencli_target_lease_registry_v2: {
+        version: 2,
+        contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: null }, automation: { windowId: 1 } },
+        leases: {
+          [adapterKey('twitter')]: {
+            windowId: 1,
+            owned: true,
+            preferredTabId: 1,
+            contextId: 'user-default',
+            ownership: 'owned',
+            lifecycle: 'ephemeral',
+            windowRole: 'automation',
+            idleDeadlineAt: deadline,
+            updatedAt: now,
+          },
+        },
+      },
+    });
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+
+    const alarmName = `opencli:lease-idle:${encodeURIComponent(adapterKey('twitter'))}`;
+    const createCalls = chrome.alarms.create.mock.calls.filter((c: unknown[]) => c[0] === alarmName);
+    expect(createCalls.length).toBeGreaterThan(0);
+    const scheduledWhen = (createCalls.at(-1)![1] as { when: number }).when;
+
+    // The alarm must fire after the ~5s remaining, NOT after a fresh 30s timeout.
+    // Without honoring `remaining`, the lease keeps getting a full 30s on every
+    // SW restart and can dodge idle expiry indefinitely.
+    expect(scheduledWhen).toBeLessThan(now + 15_000);
+    expect(scheduledWhen).toBeGreaterThan(now + 1_000);
+    expect(mod.__test__.getSession(adapterKey('twitter')).idleDeadlineAt).toBeLessThan(now + 15_000);
+  });
+
   it('releases owned leases from the idle alarm path', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -1047,7 +1156,7 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).toHaveBeenCalledTimes(1);
   });
 
-  it('marks a newly created owned automation window with an OpenCLI Adapter tab group', async () => {
+  it('does not create a visible tab group for adapter automation windows', async () => {
     const { chrome, tabs, groups } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -1055,20 +1164,13 @@ describe('background tab isolation', () => {
     const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
 
     expect(tabId).toBe(1);
-    expect(tabs[0].groupId).toBe(100);
-    expect(groups).toEqual([
-      expect.objectContaining({
-        id: 100,
-        windowId: 1,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: false,
-      }),
-    ]);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ tabIds: [1], createProperties: { windowId: 1 } });
+    expect(tabs[0].groupId).toBe(-1);
+    expect(groups).toEqual([]);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
   });
 
-  it('uses separate owned windows for browser and adapter sessions', async () => {
+  it('keeps browser groups while adapter sessions stay ungrouped in separate owned windows', async () => {
     const { chrome, tabs, groups } = createChromeMock();
     let nextWindowId = 20;
     let nextTabId = 200;
@@ -1096,10 +1198,10 @@ describe('background tab isolation', () => {
     expect(tabs.find((tab) => tab.id === adapterTabId)?.windowId).toBe(21);
     expect(chrome.windows.create).toHaveBeenNthCalledWith(1, expect.objectContaining({ focused: true }));
     expect(chrome.windows.create).toHaveBeenNthCalledWith(2, expect.objectContaining({ focused: false }));
-    expect(groups).toEqual(expect.arrayContaining([
+    expect(groups).toEqual([
       expect.objectContaining({ windowId: 20, title: 'OpenCLI Browser' }),
-      expect.objectContaining({ windowId: 21, title: 'OpenCLI Adapter' }),
-    ]));
+    ]);
+    expect(tabs.find((tab) => tab.id === adapterTabId)?.groupId).toBe(-1);
   });
 
   it('lets adapters explicitly request a foreground automation window', async () => {
@@ -1136,7 +1238,7 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).toHaveBeenCalledWith(expect.objectContaining({ focused: true }));
   });
 
-  it('reuses the existing adapter tab group when adding another owned lease tab', async () => {
+  it('creates additional adapter lease tabs in the owned window without grouping them', async () => {
     const { chrome, tabs, groups } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -1145,250 +1247,42 @@ describe('background tab isolation', () => {
     const secondTabId = await mod.__test__.resolveTabId(undefined, adapterKey('second'));
 
     expect(secondTabId).toBe(10);
-    expect(groups).toHaveLength(1);
-    expect(tabs.find((tab) => tab.id === 10)?.groupId).toBe(100);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 100, tabIds: [10] });
+    expect(tabs.find((tab) => tab.id === 10)?.windowId).toBe(1);
+    expect(tabs.find((tab) => tab.id === 10)?.groupId).toBe(-1);
+    expect(groups).toEqual([]);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
   });
 
-  it('discovers and reuses an existing OpenCLI Adapter group after service worker restart', async () => {
+  it('reuses a persisted adapter window after worker restart without recreating an adapter group', async () => {
     const { chrome, tabs, groups } = createChromeMock();
-    groups.push({
-      id: 99,
-      windowId: 1,
-      title: 'OpenCLI Adapter',
-      color: 'orange',
-      collapsed: true,
-    });
     vi.stubGlobal('chrome', chrome);
+    await chrome.storage.local.set({
+      opencli_target_lease_registry_v2: {
+        version: 2,
+        contextId: 'user-default',
+        ownedContainers: {
+          interactive: { windowId: null, groupId: null },
+          automation: { windowId: 1, groupId: null },
+        },
+        leases: {},
+      },
+    });
 
     const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    chrome.windows.create.mockClear();
+
     const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
 
-    expect(tabId).toBe(1);
-    expect(tabs[0].groupId).toBe(99);
-    expect(groups).toHaveLength(1);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 99, tabIds: [1] });
-    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs.find((tab) => tab.id === tabId)?.windowId).toBe(1);
+    expect(tabs.find((tab) => tab.id === tabId)?.groupId).toBe(-1);
+    expect(groups).toEqual([]);
   });
 
-  it('discovers and reuses an existing OpenCLI Adapter group in another window before creating one', async () => {
+  it('reuses a restored adapter preferred tab when no adapter group exists after worker restart', async () => {
     const { chrome, tabs, groups } = createChromeMock();
-    tabs.push({
-      id: 77,
-      windowId: 7,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    groups.push({
-      id: 99,
-      windowId: 7,
-      title: 'OpenCLI Adapter',
-      color: 'orange',
-      collapsed: true,
-    });
-    vi.stubGlobal('chrome', chrome);
-
-    const mod = await import('./background');
-    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
-
-    expect(tabId).toBe(77);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).toBe(7);
-    expect(tabs.find((tab) => tab.id === 77)?.groupId).toBe(99);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 99, tabIds: [77] });
-    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
-  });
-
-  it('prefers a focused OpenCLI Adapter group when multiple matching groups exist', async () => {
-    const { chrome, tabs, groups, setLastFocusedWindowId } = createChromeMock();
-    setLastFocusedWindowId(8);
-    tabs.push({
-      id: 77,
-      windowId: 7,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    tabs.push({
-      id: 78,
-      windowId: 8,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    groups.push(
-      {
-        id: 99,
-        windowId: 7,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-      {
-        id: 98,
-        windowId: 8,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-    );
-    vi.stubGlobal('chrome', chrome);
-
-    const mod = await import('./background');
-    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
-
-    expect(tabId).toBe(78);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).toBe(8);
-    expect(tabs.find((tab) => tab.id === 78)?.groupId).toBe(98);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 98, tabIds: [78] });
-  });
-
-  it('prefers an OpenCLI Adapter group with a reusable debuggable tab when none are focused', async () => {
-    const { chrome, tabs, groups, setLastFocusedWindowId } = createChromeMock();
-    setLastFocusedWindowId(2);
-    tabs.push({
-      id: 77,
-      windowId: 7,
-      url: 'chrome://settings',
-      title: 'settings',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    tabs.push({
-      id: 78,
-      windowId: 8,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    groups.push(
-      {
-        id: 97,
-        windowId: 7,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-      {
-        id: 98,
-        windowId: 8,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-    );
-    vi.stubGlobal('chrome', chrome);
-
-    const mod = await import('./background');
-    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
-
-    expect(tabId).toBe(78);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).toBe(8);
-    expect(tabs.find((tab) => tab.id === 78)?.groupId).toBe(98);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 98, tabIds: [78] });
-  });
-
-  it('uses the lowest group id as the final OpenCLI Adapter group tiebreaker', async () => {
-    const { chrome, tabs, groups, setLastFocusedWindowId } = createChromeMock();
-    setLastFocusedWindowId(2);
-    tabs.push({
-      id: 77,
-      windowId: 7,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    tabs.push({
-      id: 78,
-      windowId: 8,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    groups.push(
-      {
-        id: 99,
-        windowId: 7,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-      {
-        id: 98,
-        windowId: 8,
-        title: 'OpenCLI Adapter',
-        color: 'orange',
-        collapsed: true,
-      },
-    );
-    vi.stubGlobal('chrome', chrome);
-
-    const mod = await import('./background');
-    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
-
-    expect(tabId).toBe(78);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).toBe(8);
-    expect(tabs.find((tab) => tab.id === 78)?.groupId).toBe(98);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 98, tabIds: [78] });
-  });
-
-  it('discovers and reuses a legacy OpenCLI automation group before creating a duplicate', async () => {
-    const { chrome, tabs, groups } = createChromeMock();
-    tabs.push({
-      id: 78,
-      windowId: 8,
-      url: 'about:blank',
-      title: 'blank',
-      active: true,
-      status: 'complete',
-      groupId: -1,
-    });
-    groups.push({
-      id: 98,
-      windowId: 8,
-      title: 'OpenCLI',
-      color: 'orange',
-      collapsed: true,
-    });
-    vi.stubGlobal('chrome', chrome);
-
-    const mod = await import('./background');
-    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
-
-    expect(tabId).toBe(78);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).toBe(8);
-    expect(tabs.find((tab) => tab.id === 78)?.groupId).toBe(98);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 98, tabIds: [78] });
-    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
-  });
-
-  it('reuses a persisted automation group id after service worker restart even if the user renamed it', async () => {
-    const { chrome, tabs, groups } = createChromeMock();
-    groups.push({
-      id: 99,
-      windowId: 1,
-      title: 'My Automation',
-      color: 'cyan',
-      collapsed: true,
-    });
+    const deadline = Date.now() + 30_000;
     vi.stubGlobal('chrome', chrome);
     await chrome.storage.local.set({
       opencli_target_lease_registry_v2: {
@@ -1404,7 +1298,7 @@ describe('background tab isolation', () => {
             ownership: 'owned',
             lifecycle: 'ephemeral',
             windowRole: 'automation',
-            idleDeadlineAt: Date.now() + 30_000,
+            idleDeadlineAt: deadline,
             updatedAt: Date.now(),
           },
         },
@@ -1413,58 +1307,72 @@ describe('background tab isolation', () => {
 
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    chrome.windows.create.mockClear();
 
-    expect(tabs[0].groupId).toBe(99);
-    expect(groups).toEqual([
-      expect.objectContaining({
-        id: 99,
-        title: 'My Automation',
-        color: 'cyan',
-        collapsed: true,
-      }),
-    ]);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 99, tabIds: [1] });
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
+
+    expect(tabId).toBe(1);
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs[0].groupId).toBe(-1);
+    expect(groups).toEqual([]);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
     expect(chrome.tabGroups.update).not.toHaveBeenCalled();
   });
 
-  it('falls back to title discovery when a persisted automation group id is stale', async () => {
+  it('ignores legacy OpenCLI Adapter groups when choosing an adapter container', async () => {
     const { chrome, tabs, groups } = createChromeMock();
+    tabs.push({
+      id: 77,
+      windowId: 7,
+      url: 'about:blank',
+      title: 'blank',
+      active: true,
+      status: 'complete',
+      groupId: 99,
+    });
     groups.push({
       id: 99,
-      windowId: 1,
+      windowId: 7,
       title: 'OpenCLI Adapter',
       color: 'orange',
       collapsed: true,
     });
     vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
+
+    expect(tabId).not.toBe(77);
+    expect(mod.__test__.getAutomationWindowId(adapterKey('twitter'))).not.toBe(7);
+    expect(tabs.find((tab) => tab.id === 77)?.groupId).toBe(99);
+    expect(groups).toHaveLength(1);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse a user http tab from an adapter-owned window without an owned lease signal', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
     await chrome.storage.local.set({
       opencli_target_lease_registry_v2: {
         version: 2,
         contextId: 'user-default',
-        ownedContainers: { interactive: { windowId: null }, automation: { windowId: 1, groupId: 404 } },
-        leases: {
-          [adapterKey('twitter')]: {
-            windowId: 1,
-            owned: true,
-            preferredTabId: 1,
-            contextId: 'user-default',
-            ownership: 'owned',
-            lifecycle: 'ephemeral',
-            windowRole: 'automation',
-            idleDeadlineAt: Date.now() + 30_000,
-            updatedAt: Date.now(),
-          },
-        },
+        ownedContainers: { interactive: { windowId: null }, automation: { windowId: 1, groupId: 99 } },
+        leases: {},
       },
     });
 
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    chrome.windows.create.mockClear();
 
-    expect(tabs[0].groupId).toBe(99);
-    expect(groups).toHaveLength(1);
-    expect(chrome.tabs.group).toHaveBeenCalledWith({ groupId: 99, tabIds: [1] });
-    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'), 'https://after.example');
+
+    expect(tabId).not.toBe(1);
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs.find((tab) => tab.id === 1)?.url).toBe('https://automation.example');
+    expect(tabs.find((tab) => tab.id === tabId)?.url).toBe('https://after.example');
+    expect(tabs.find((tab) => tab.id === tabId)?.groupId).toBe(-1);
   });
 
   it('does not group borrowed user tabs for bound sessions', async () => {
@@ -1532,6 +1440,22 @@ describe('background tab isolation', () => {
     // Should still resolve (by finding/creating a tab in the correct window)
     const tabId = await mod.__test__.resolveTabId(1, adapterKey('twitter'));
     expect(typeof tabId).toBe('number');
+  });
+
+  it('does not fall back from an owned session to a user http tab in the same window', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('twitter'), { windowId: 1, owned: true, preferredTabId: 3 });
+
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('twitter'));
+
+    expect(tabId).not.toBe(1);
+    expect(tabs.find((tab) => tab.id === 1)?.url).toBe('https://automation.example');
+    expect(tabs.find((tab) => tab.id === 1)?.groupId).toBe(-1);
+    expect(tabs.find((tab) => tab.id === tabId)?.url).toBe('about:blank');
+    expect(tabs.find((tab) => tab.id === tabId)?.groupId).toBe(-1);
   });
 
   it('idle timeout releases the automation lease for adapter:notebooklm', async () => {
